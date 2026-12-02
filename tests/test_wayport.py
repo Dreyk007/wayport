@@ -564,6 +564,135 @@ def test_embedded_guest_scripts_compile_and_shellcheck(app):
         assert res_sc.returncode == 0, res_sc.stdout + res_sc.stderr
 
 
+def test_guest_wrapper_shm_nudge_omits_cli_flags_and_display(app, monkeypatch, tmp_path):
+    """Qoder 0.6.1+ rejects second-instance activation if argv contains `-*` flags or re-execs to x11 via DISPLAY."""
+    monkeypatch.setattr(app, "ENABLE_PORTAL_ROUTING", False)
+    monkeypatch.setattr(app, "ENABLE_SINGLETON_TAKEOVER", False)
+    monkeypatch.setattr(app, "ELECTRON_SHM_NUDGE_DELAY_SEC", 0.1)
+
+    wrapper_path = tmp_path / "wayport-wrapper"
+    wrapper_path.write_text(app.render_guest_wrapper(), encoding="utf-8")
+    wrapper_path.chmod(0o755)
+
+    # Create a fake Electron/Qoder binary dir
+    app_dir = tmp_path / "Qoder"
+    app_dir.mkdir()
+    (app_dir / "icudtl.dat").write_bytes(b"")
+    log_file = tmp_path / "qoder_calls.log"
+    ready_file = tmp_path / "nudge_seen"
+    fake_qoder = app_dir / "qoder"
+    fake_qoder.write_text(
+        f"""#!/usr/bin/env bash
+printf 'ARGS=%s|DISPLAY=%s|HINT=%s\\n' "$*" "${{DISPLAY-<unset>}}" "${{ELECTRON_OZONE_PLATFORM_HINT-<unset>}}" >> {str(log_file)!r}
+if [ "$#" -gt 0 ]; then
+    for _ in $(seq 1 40); do
+        [ -f {str(ready_file)!r} ] && exit 0
+        sleep 0.05
+    done
+    exit 0
+else
+    touch {str(ready_file)!r}
+    exit 0
+fi
+""",
+        encoding="utf-8",
+    )
+    fake_qoder.chmod(0o755)
+
+    runtime_dir = tmp_path / "runtime"
+    runtime_dir.mkdir()
+    stub_path = tmp_path / "stub_bin"
+    stub_path.mkdir()
+    # Stub dbus-send so section 3 does not wait 2s on an isolated session
+    dbus_stub = stub_path / "dbus-send"
+    dbus_stub.write_text("#!/bin/sh\necho '   boolean true'\n", encoding="utf-8")
+    dbus_stub.chmod(0o755)
+
+    env = os.environ.copy()
+    env["XDG_RUNTIME_DIR"] = str(runtime_dir)
+    env["WAYLAND_DISPLAY"] = "waypipe-test-1"
+    env["WAYPORT_NO_GPU"] = "1"
+    env["WAYPORT_INSTANCE_ID"] = "wayport_test_nudge_1"
+    env["DISPLAY"] = ":0"
+    env["PATH"] = f"{stub_path}:{env.get('PATH', '')}"
+
+    # Run inside a sacrificial parent process because wayport-wrapper cleanup() terminates $PPID.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import subprocess, sys; subprocess.call(sys.argv[1:])",
+            str(wrapper_path),
+            "--inner",
+            str(fake_qoder),
+        ],
+        env=env,
+        timeout=10,
+        check=False,
+    )
+
+    lines = log_file.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2, f"Expected initial launch + nudge, got: {lines}"
+    assert lines[0] == "ARGS=--ozone-platform=wayland --password-store=kwallet6|DISPLAY=:0|HINT=wayland"
+    assert lines[1] == "ARGS=|DISPLAY=<unset>|HINT=wayland"
+
+    # Also verify fast-exit handoff reactivation when another live WAYPORT_SESSION=1 qoder exists
+    log_file.unlink()
+    sock_path = runtime_dir / "waypipe-live-peer"
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sock_path))
+    srv.listen(1)
+
+    peer_qoder = app_dir / "qoder-peer"
+    peer_qoder.write_text("#!/bin/bash\nsleep 30\n", encoding="utf-8")
+    peer_qoder.chmod(0o755)
+
+    # Second launch exits immediately (simulating Chromium SingletonLock handoff)
+    fake_qoder.write_text(
+        f"""#!/usr/bin/env bash
+printf 'ARGS=%s|DISPLAY=%s\\n' "$*" "${{DISPLAY-<unset>}}" >> {str(log_file)!r}
+exit 0
+""",
+        encoding="utf-8",
+    )
+    fake_qoder.chmod(0o755)
+
+    peer_env = env.copy()
+    peer_env["WAYPORT_SESSION"] = "1"
+    peer_env["WAYPORT_INSTANCE_ID"] = "wayport_test_other_instance"
+    peer_env["WAYLAND_DISPLAY"] = "waypipe-live-peer"
+    peer_proc = subprocess.Popen([str(peer_qoder)], env=peer_env)
+    try:
+        handoff_env = env.copy()
+        handoff_env["WAYPORT_INSTANCE_ID"] = "wayport_test_handoff_2"
+        handoff_env["WAYLAND_DISPLAY"] = "waypipe-test-2"
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import subprocess, sys; subprocess.call(sys.argv[1:])",
+                str(wrapper_path),
+                "--inner",
+                str(fake_qoder),
+                "--ozone-platform=wayland",
+                "--password-store=kwallet6",
+            ],
+            env=handoff_env,
+            timeout=10,
+            check=False,
+        )
+    finally:
+        peer_proc.terminate()
+        peer_proc.wait(timeout=5)
+        srv.close()
+
+    handoff_lines = log_file.read_text(encoding="utf-8").splitlines()
+    assert handoff_lines == [
+        "ARGS=--ozone-platform=wayland --password-store=kwallet6|DISPLAY=:0",
+        "ARGS=|DISPLAY=<unset>",
+    ]
+
+
 def test_vectorized_rgba_to_argb32_matches_reference(app):
     tray_src = app.render_guest_tray_agent()
     # Extract rgba_to_argb32 directly from rendered script without importing dbus/gi

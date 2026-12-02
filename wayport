@@ -955,6 +955,34 @@ should_shm_nudge() {
     return 1
 }
 
+has_other_live_wayport_instance() {
+    local pid_dir pid cmdline proc_wd proc_sock
+    for pid_dir in /proc/[0-9]*; do
+        pid="${pid_dir#/proc/}"
+        [ "$pid" = "$$" ] && continue
+        [ "$pid" = "$WP_SERVER_PID" ] && continue
+        [ -O "$pid_dir" ] || continue
+        [ -r "${pid_dir}/environ" ] || continue
+        grep -Fqz "WAYPORT_SESSION=1" "${pid_dir}/environ" 2>/dev/null || continue
+        grep -Fqz "WAYPORT_INSTANCE_ID=${WAYPORT_INSTANCE_ID}" "${pid_dir}/environ" 2>/dev/null && continue
+        matches_app_proc "$pid" || continue
+        [ -r "${pid_dir}/cmdline" ] || continue
+        cmdline="$({ tr '\0' ' ' < "${pid_dir}/cmdline"; } 2>/dev/null || true)"
+        case "$cmdline" in
+            *waypipe*|*wayport-tray-agent*|*wayport-daemon*) continue ;;
+        esac
+        proc_wd="$({ tr '\0' '\n' < "${pid_dir}/environ"; } 2>/dev/null | sed -n 's/^WAYLAND_DISPLAY=//p' | head -n 1 || true)"
+        case "$proc_wd" in
+            /*) proc_sock="$proc_wd" ;;
+            *)  proc_sock="${XDG_RUNTIME_DIR}/${proc_wd}" ;;
+        esac
+        if [ -n "$proc_wd" ] && [ -S "$proc_sock" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 # 8. Execute the application (with optional single-instance nudge for wl_shm ready-to-show deadlock)
 START_TS="$(date +%s)"
 NUDGE_PID=""
@@ -965,7 +993,10 @@ if [ "${WAYPORT_NO_GPU:-1}" = "1" ] && [ "${#ELECTRON_SHM_NUDGE_APPS[@]}" -gt 0 
     (
         sleep "$ELECTRON_SHM_NUDGE_DELAY_SEC"
         if kill -0 "$APP_MAIN_PID" 2>/dev/null; then
-            "$1" --ozone-platform=wayland --password-store=kwallet6 >/dev/null 2>&1 || true
+            # Invoke with no CLI flags (and without DISPLAY) so strict single-instance
+            # handlers (e.g. Qoder 0.6.1+ checking `!argv.some(a => a.startsWith("-"))`)
+            # treat the nudge as an explicit activation intent instead of ignoring it.
+            env -u DISPLAY "$1" >/dev/null 2>&1 || true
         fi
     ) &
     NUDGE_PID=$!
@@ -977,6 +1008,23 @@ END_TS="$(date +%s)"
 if [ -n "$NUDGE_PID" ]; then
     kill "$NUDGE_PID" 2>/dev/null || true
     wait "$NUDGE_PID" 2>/dev/null || true
+fi
+
+# If a strict single-instance app (e.g. Qoder 0.6.1+) exited immediately after handing
+# off to an already-running wayport instance, wayport's injected `--ozone-platform=...` /
+# `--password-store=...` flags can suppress window activation. Re-activate cleanly when
+# the user passed no extra arguments.
+if [ "$APP_RC" -eq 0 ] && [ $((END_TS - START_TS)) -lt "$FAST_FORK_THRESHOLD_SEC" ] && [ "${#ELECTRON_SHM_NUDGE_APPS[@]}" -gt 0 ] && should_shm_nudge "$APP_BIN"; then
+    HAS_USER_ARGS=0
+    for arg in "${@:2}"; do
+        case "$arg" in
+            --ozone-platform=*|--password-store=*) ;;
+            *) HAS_USER_ARGS=1; break ;;
+        esac
+    done
+    if [ "$HAS_USER_ARGS" -eq 0 ] && has_other_live_wayport_instance; then
+        env -u DISPLAY "$1" >/dev/null 2>&1 || true
+    fi
 fi
 
 # 9. Keepalive loop for fast-forking CLI launchers (e.g. code, antigravity)
