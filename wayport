@@ -2146,9 +2146,8 @@ def list_desktop_apps() -> list[dict[str, str]]:
 def read_desktop_file(app_id: str) -> str | None:
     if not app_id or "/" in app_id or ".." in app_id:
         return None
-    clean_id = app_id[:-8] if app_id.endswith(".desktop") else app_id
     for raw_dir in DESKTOP_APP_SEARCH_DIRS:
-        cand = Path(os.path.expanduser(raw_dir)) / f"{clean_id}.desktop"
+        cand = Path(os.path.expanduser(raw_dir)) / f"{app_id}.desktop"
         if cand.is_file():
             try:
                 return cand.read_text(encoding="utf-8", errors="replace")
@@ -2260,6 +2259,7 @@ def handle_client(conn: socket.socket, peer_cid: int | None = None) -> None:
                     "uid": uid,
                     "runtime_dir": runtime_dir,
                     "allow_script_sync": ALLOW_SCRIPT_SYNC,
+                    "exact_desktop_lookup": True,
                 },
             )
             return
@@ -3159,21 +3159,22 @@ class SSHControlTransport(ControlTransport):
             raise TransportError(f"Malformed application list from '{self.cfg.vm_target}': {exc}") from exc
 
     def read_desktop_file(self, app_id: str) -> str | None:
-        clean_id = app_id[:-8] if app_id.endswith(".desktop") else app_id
+        if not app_id or "/" in app_id or ".." in app_id:
+            return None
         dirs_json = json.dumps(list(DESKTOP_APP_SEARCH_DIRS))
         py_code = (
             "import json, os, sys\n"
             "dirs = json.loads(sys.argv[1])\n"
-            "clean_id = sys.argv[2]\n"
-            "if '/' in clean_id or '..' in clean_id: sys.exit(1)\n"
+            "app_id = sys.argv[2]\n"
+            "if not app_id or '/' in app_id or '..' in app_id: sys.exit(1)\n"
             "for raw_d in dirs:\n"
-            "  cand = os.path.join(os.path.expanduser(raw_d), clean_id + '.desktop')\n"
+            "  cand = os.path.join(os.path.expanduser(raw_d), app_id + '.desktop')\n"
             "  if os.path.isfile(cand):\n"
             "    with open(cand, 'rb') as f: sys.stdout.buffer.write(f.read())\n"
             "    sys.exit(0)\n"
             "sys.exit(2)\n"
         )
-        remote_cmd = f"python3 -c {shlex.quote(py_code)} {shlex.quote(dirs_json)} {shlex.quote(clean_id)}"
+        remote_cmd = f"python3 -c {shlex.quote(py_code)} {shlex.quote(dirs_json)} {shlex.quote(app_id)}"
         raw = self.run_command(remote_cmd, check=False)
         text = raw.decode("utf-8", errors="replace").strip()
         return text if text else None
@@ -3216,6 +3217,10 @@ class SSHControlTransport(ControlTransport):
 
 class VsockControlTransport(ControlTransport):
     """Control plane over pure AF_VSOCK JSON-RPC to `wayport-daemon` (zero SSH)."""
+
+    def __init__(self, cfg: RuntimeConfig) -> None:
+        super().__init__(cfg)
+        self._exact_desktop_lookup: bool | None = None
 
     def _connect(self, timeout: float = 10.0) -> socket.socket:
         if self.cfg.vsock_cid is None:
@@ -3279,6 +3284,7 @@ class VsockControlTransport(ControlTransport):
                 pass
 
         ping_info = self._rpc({"op": "ping"})
+        self._exact_desktop_lookup = bool(ping_info.get("exact_desktop_lookup", False))
         if ALLOW_VSOCK_SCRIPT_SYNC and ping_info.get("allow_script_sync", True):
             self._rpc({
                 "op": "sync_scripts",
@@ -3299,9 +3305,25 @@ class VsockControlTransport(ControlTransport):
         resp = self._rpc({"op": "list_apps"})
         return [(str(item["id"]), str(item["name"])) for item in (resp.get("apps") or [])]
 
+    def _supports_exact_desktop_lookup(self) -> bool:
+        if self._exact_desktop_lookup is None:
+            try:
+                ping_info = self._rpc({"op": "ping"}, timeout=5.0)
+                self._exact_desktop_lookup = bool(ping_info.get("exact_desktop_lookup", False))
+            except TransportError:
+                return False
+        return self._exact_desktop_lookup
+
     def read_desktop_file(self, app_id: str) -> str | None:
+        if not app_id or "/" in app_id or ".." in app_id:
+            return None
+        wire_app_id = app_id
+        if app_id.endswith(".desktop") and not self._supports_exact_desktop_lookup():
+            # Older guest wayport-daemon unconditionally strips one trailing ".desktop"
+            # before appending ".desktop"; compensate so lookup stays exact.
+            wire_app_id = f"{app_id}.desktop"
         try:
-            resp = self._rpc({"op": "get_desktop", "app_id": app_id})
+            resp = self._rpc({"op": "get_desktop", "app_id": wire_app_id})
             return str(resp.get("content", "")) or None
         except TransportError:
             return None
@@ -4411,6 +4433,16 @@ def list_guest_applications(cfg: RuntimeConfig) -> None:
         print(f"{app_id:<45} | {name}")
 
 
+def _desktop_id_candidates(app_id: str) -> list[str]:
+    """Returns candidate desktop file IDs: exact ID first, then with one trailing `.desktop` stripped."""
+    if not app_id or "/" in app_id or ".." in app_id:
+        return []
+    candidates = [app_id]
+    if app_id.endswith(".desktop") and len(app_id) > len(".desktop"):
+        candidates.append(app_id[:-8])
+    return candidates
+
+
 def export_applications(cfg: RuntimeConfig, app_ids: list[str]) -> None:
     """Deploys guest scripts, exports .desktop files + icons, and enables the host tray service."""
     transport = create_control_transport(cfg)
@@ -4422,20 +4454,25 @@ def export_applications(cfg: RuntimeConfig, app_ids: list[str]) -> None:
     exported_count = 0
 
     for app_id in app_ids:
-        clean_id = app_id[:-8] if app_id.endswith(".desktop") else app_id
-        raw_text = transport.read_desktop_file(clean_id)
-        if not raw_text:
-            print(f"[WARN] Application '{clean_id}' not found on '{cfg.vm_label}'. Skipping.", file=sys.stderr)
+        resolved_id: str | None = None
+        raw_text: str | None = None
+        for candidate in _desktop_id_candidates(app_id):
+            raw_text = transport.read_desktop_file(candidate)
+            if raw_text:
+                resolved_id = candidate
+                break
+        if not raw_text or resolved_id is None:
+            print(f"[WARN] Application '{app_id}' not found on '{cfg.vm_label}'. Skipping.", file=sys.stderr)
             continue
 
         raw_icon = extract_desktop_entry_icon(raw_text)
         resolved_icon = save_guest_icon(cfg, transport, raw_icon)
         transformed_text = transform_desktop_file(raw_text, cfg, resolved_icon)
 
-        target_file = HOST_APPS_DIR / f"wayport-{cfg.vm_slug}-{clean_id}.desktop"
+        target_file = HOST_APPS_DIR / f"wayport-{cfg.vm_slug}-{resolved_id}.desktop"
         target_file.write_text(transformed_text, encoding="utf-8")
         target_file.chmod(0o644)
-        print(f"[OK] Exported '{clean_id}' -> {target_file}")
+        print(f"[OK] Exported '{resolved_id}' -> {target_file}")
         exported_count += 1
 
     if exported_count > 0:
@@ -4468,12 +4505,14 @@ def remove_applications(cfg: RuntimeConfig, app_ids: list[str], remove_all: bool
             print(f"[REMOVED] {service_path}")
     else:
         for app_id in app_ids:
-            clean_id = app_id[:-8] if app_id.endswith(".desktop") else app_id
+            candidates = _desktop_id_candidates(app_id)
             for prefix in prefixes:
-                target_file = HOST_APPS_DIR / f"wayport-{prefix}-{clean_id}.desktop"
-                if target_file.exists():
-                    target_file.unlink()
-                    print(f"[REMOVED] {target_file}")
+                for candidate in candidates:
+                    target_file = HOST_APPS_DIR / f"wayport-{prefix}-{candidate}.desktop"
+                    if target_file.exists():
+                        target_file.unlink()
+                        print(f"[REMOVED] {target_file}")
+                        break
 
     refresh_host_desktop_cache()
     print("[DONE] Desktop launcher cache updated.")

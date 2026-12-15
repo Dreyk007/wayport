@@ -760,14 +760,30 @@ def test_guest_control_daemon_json_rpc_over_socketpair(app, tmp_path):
     ping = rpc_call({"op": "ping"}, peer_cid=2)
     assert ping["ok"] is True
     assert ping["version"] == app.__version__
+    assert ping["exact_desktop_lookup"] is True
+
+    (apps_dir / "ai.opencode.desktop.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=OpenCode\nExec=/usr/bin/opencode\n",
+        encoding="utf-8",
+    )
 
     listed = rpc_call({"op": "list_apps"}, peer_cid=2)
     assert listed["ok"] is True
-    assert listed["apps"] == [{"id": "demo", "name": "Demo App"}]
+    assert listed["apps"] == [
+        {"id": "ai.opencode.desktop", "name": "OpenCode"},
+        {"id": "demo", "name": "Demo App"},
+    ]
 
     desk = rpc_call({"op": "get_desktop", "app_id": "demo"}, peer_cid=2)
     assert desk["ok"] is True
     assert "Name=Demo App" in desk["content"]
+
+    opencode_desk = rpc_call({"op": "get_desktop", "app_id": "ai.opencode.desktop"}, peer_cid=2)
+    assert opencode_desk["ok"] is True
+    assert "Name=OpenCode" in opencode_desk["content"]
+
+    # Exact lookup must not silently strip .desktop from a plain app ID
+    assert rpc_call({"op": "get_desktop", "app_id": "demo.desktop"}, peer_cid=2)["ok"] is False
 
     icon = rpc_call({"op": "get_icon", "icon_name": "demo-icon"}, peer_cid=2)
     assert icon["ok"] is True
@@ -897,3 +913,132 @@ def test_install_sh_uninstall_cleans_all_artifacts_safely(tmp_path):
     assert unrelated_bin.exists()
     assert unrelated_desktop.exists()
     assert unrelated_unit.exists()
+
+
+def test_ssh_transport_and_export_remove_with_dot_desktop_app_id(app, monkeypatch, tmp_path, capsys):
+    guest_apps = tmp_path / "guest-apps"
+    host_apps = tmp_path / "host-apps"
+    host_icons = tmp_path / "host-icons"
+    guest_apps.mkdir()
+    host_apps.mkdir()
+    host_icons.mkdir()
+
+    (guest_apps / "ai.opencode.desktop.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=OpenCode\nExec=/usr/bin/opencode %U\n",
+        encoding="utf-8",
+    )
+    (guest_apps / "demo.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Demo App\nExec=/usr/bin/demo\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(app, "DESKTOP_APP_SEARCH_DIRS", (str(guest_apps),))
+    monkeypatch.setattr(app, "ICON_SEARCH_DIRS", ())
+    monkeypatch.setattr(app, "HOST_APPS_DIR", host_apps)
+    monkeypatch.setattr(app, "HOST_ICONS_DIR", host_icons)
+    monkeypatch.setattr(app, "setup_host_tray_systemd_service", lambda cfg: None)
+    monkeypatch.setattr(app, "refresh_host_desktop_cache", lambda: None)
+
+    cfg = app.build_runtime_config(mode="hybrid", vm_target="user@vm.local")
+    transport = app.SSHControlTransport(cfg)
+
+    def exec_locally(remote_cmd, *, stdin_bytes=None, check=True):
+        res = subprocess.run(
+            ["bash", "-c", remote_cmd],
+            input=stdin_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=check,
+        )
+        return res.stdout
+
+    monkeypatch.setattr(transport, "run_command", exec_locally)
+    monkeypatch.setattr(transport, "ensure_guest_scripts", lambda force=False: {})
+    monkeypatch.setattr(app, "create_control_transport", lambda c: transport)
+
+    assert transport.list_apps() == [
+        ("ai.opencode.desktop", "OpenCode"),
+        ("demo", "Demo App"),
+    ]
+    assert transport.read_desktop_file("ai.opencode.desktop") is not None
+    assert transport.read_desktop_file("demo.desktop") is None
+
+    # 1. Export using exact app ID ending with .desktop, plain app with .desktop suffix, and missing app
+    app.export_applications(cfg, ["ai.opencode.desktop", "demo.desktop", "missing.desktop"])
+    captured = capsys.readouterr()
+    assert "Application 'missing.desktop' not found" in captured.err
+
+    opencode_file = host_apps / f"wayport-{cfg.vm_slug}-ai.opencode.desktop.desktop"
+    demo_file = host_apps / f"wayport-{cfg.vm_slug}-demo.desktop"
+    assert opencode_file.is_file()
+    assert demo_file.is_file()
+    assert not (host_apps / f"wayport-{cfg.vm_slug}-demo.desktop.desktop").exists()
+
+    # 2. Remove using exact ID and with extra .desktop suffix
+    app.remove_applications(cfg, ["ai.opencode.desktop", "demo.desktop"], remove_all=False)
+    assert not opencode_file.exists()
+    assert not demo_file.exists()
+
+    # 3. Export passing full filename ai.opencode.desktop.desktop resolves to canonical ID
+    app.export_applications(cfg, ["ai.opencode.desktop.desktop"])
+    assert opencode_file.is_file()
+    assert not (host_apps / f"wayport-{cfg.vm_slug}-ai.opencode.desktop.desktop.desktop").exists()
+
+    # 4. Remove passing full filename ai.opencode.desktop.desktop removes canonical exported file
+    app.remove_applications(cfg, ["ai.opencode.desktop.desktop"], remove_all=False)
+    assert not opencode_file.exists()
+
+
+@pytest.mark.parametrize("legacy_daemon", [False, True])
+def test_vsock_export_dot_desktop_app_id_new_and_legacy_daemon(app, monkeypatch, tmp_path, legacy_daemon):
+    host_apps = tmp_path / "host-apps"
+    host_icons = tmp_path / "host-icons"
+    host_cache = tmp_path / "host-cache"
+    host_apps.mkdir()
+    host_icons.mkdir()
+    host_cache.mkdir()
+
+    desktop_files = {
+        "ai.opencode.desktop.desktop": "[Desktop Entry]\nType=Application\nName=OpenCode\nExec=/usr/bin/opencode\n",
+        "demo.desktop": "[Desktop Entry]\nType=Application\nName=Demo App\nExec=/usr/bin/demo\n",
+    }
+
+    monkeypatch.setattr(app, "HOST_APPS_DIR", host_apps)
+    monkeypatch.setattr(app, "HOST_ICONS_DIR", host_icons)
+    monkeypatch.setattr(app, "HOST_CACHE_DIR", host_cache)
+    monkeypatch.setattr(app, "setup_host_tray_systemd_service", lambda cfg: None)
+    monkeypatch.setattr(app, "refresh_host_desktop_cache", lambda: None)
+
+    cfg = app.build_runtime_config(mode="vsock", vsock_cid=3, vm_target="DebianTestingKDE-VM")
+    transport = app.VsockControlTransport(cfg)
+
+    def fake_rpc(payload, timeout=15.0):
+        op = payload.get("op")
+        if op == "ping":
+            resp = {"ok": True, "version": "0.2.3", "uid": 1000, "runtime_dir": "/tmp", "allow_script_sync": False}
+            if not legacy_daemon:
+                resp["exact_desktop_lookup"] = True
+            return resp
+        if op == "get_desktop":
+            req_id = str(payload.get("app_id", ""))
+            if legacy_daemon:
+                clean_id = req_id[:-8] if req_id.endswith(".desktop") else req_id
+                filename = f"{clean_id}.desktop"
+            else:
+                filename = f"{req_id}.desktop"
+            if filename in desktop_files:
+                return {"ok": True, "content": desktop_files[filename]}
+            raise app.TransportError("Desktop file not found")
+        raise AssertionError(f"Unexpected RPC op: {op}")
+
+    monkeypatch.setattr(transport, "_rpc", fake_rpc)
+    monkeypatch.setattr(app, "create_control_transport", lambda c: transport)
+
+    app.export_applications(cfg, ["ai.opencode.desktop", "ai.opencode.desktop.desktop", "demo", "demo.desktop"])
+
+    opencode_file = host_apps / f"wayport-{cfg.vm_slug}-ai.opencode.desktop.desktop"
+    demo_file = host_apps / f"wayport-{cfg.vm_slug}-demo.desktop"
+    assert opencode_file.is_file()
+    assert demo_file.is_file()
+    assert not (host_apps / f"wayport-{cfg.vm_slug}-ai.opencode.desktop.desktop.desktop").exists()
+    assert not (host_apps / f"wayport-{cfg.vm_slug}-demo.desktop.desktop").exists()
