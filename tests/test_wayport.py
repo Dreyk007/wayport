@@ -1015,7 +1015,7 @@ def test_vsock_export_dot_desktop_app_id_new_and_legacy_daemon(app, monkeypatch,
     def fake_rpc(payload, timeout=15.0):
         op = payload.get("op")
         if op == "ping":
-            resp = {"ok": True, "version": "0.2.3", "uid": 1000, "runtime_dir": "/tmp", "allow_script_sync": False}
+            resp = {"ok": True, "version": "0.2.3" if legacy_daemon else app.__version__, "uid": 1000, "runtime_dir": "/tmp", "allow_script_sync": False}
             if not legacy_daemon:
                 resp["exact_desktop_lookup"] = True
             return resp

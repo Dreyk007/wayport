@@ -1,6 +1,6 @@
 # `wayport` Architecture
 
-This document describes the internal architecture, transport modes, wire protocols, process lifecycle, and security model of `wayport` (`v0.2.3`).
+This document describes the internal architecture, transport modes, wire protocols, process lifecycle, and security model of `wayport` (`v0.2.4`).
 
 ---
 
@@ -149,7 +149,7 @@ sequenceDiagram
 
 | Operation (`op`) | Request Fields | Response |
 | :--- | :--- | :--- |
-| `ping` | `{}` | `{"ok": true, "version": "0.2", "uid": 1000, "runtime_dir": "/run/user/1000", "allow_script_sync": true}` |
+| `ping` | `{}` | `{"ok": true, "version": "0.2.4", "uid": 1000, "runtime_dir": "/run/user/1000", "allow_script_sync": true, "exact_desktop_lookup": true}` |
 | `list_apps` | `{}` | `{"ok": true, "apps": [{"id": "...", "name": "..."}, ...]}` |
 | `get_desktop` | `{"app_id": "google-chrome"}` | `{"ok": true, "content": "[Desktop Entry]\n..."}` |
 | `get_icon` | `{"icon_name": "google-chrome"}` | `{"ok": true, "ext": ".svg", "b64": "..."}` |
