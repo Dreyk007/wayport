@@ -1,0 +1,54 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wayport"
+version = "0.3.0"
+description = "Seamless Remote & KVM Guest Application Exporter, Runner, System Tray & Desktop Notification Bridge for KDE Plasma 6 (Wayland)."
+license = { text = "GPL-3.0-or-later" }
+requires-python = ">=3.10"
+dependencies = [
+    "msgspec>=0.18",
+    "dbus-fast>=2.24",
+    "pillow>=10.0",
+    "tomli>=2.0; python_version < '3.11'",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "nuitka>=2.4",
+    "patchelf>=0.17; sys_platform == 'linux'",
+]
+
+[project.scripts]
+wayport = "wayport.__main__:run_entrypoint"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/wayport"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 108
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.10"
+mypy_path = "src"
+check_untyped_defs = true
+disallow_incomplete_defs = true
+warn_unused_ignores = true
+no_implicit_optional = true

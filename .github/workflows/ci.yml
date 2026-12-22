@@ -9,36 +9,41 @@ on:
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
+          cache: pip
 
-      - name: Install test & lint tools
+      - name: Install shellcheck
         run: |
           sudo apt-get update
           sudo apt-get install -y shellcheck
-          python3 -m pip install --upgrade pytest
 
-      - name: Syntax check (py_compile)
-        run: python3 -m py_compile wayport
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run ruff
+        run: ruff check src/ tests/ scripts/
+
+      - name: Run mypy
+        run: mypy src/wayport scripts/build_binary.py
 
       - name: Run pytest suite
         run: pytest -v tests/
 
-      - name: Shellcheck install.sh and embedded guest wrapper
-        run: |
-          shellcheck install.sh
-          python3 - <<'EOF' | shellcheck -s bash -
-          import importlib.machinery, importlib.util, sys
-          loader = importlib.machinery.SourceFileLoader("wayport", "wayport")
-          spec = importlib.util.spec_from_loader("wayport", loader)
-          mod = importlib.util.module_from_spec(spec)
-          sys.modules[spec.name] = mod
-          loader.exec_module(mod)
-          print(mod.render_guest_wrapper())
-          EOF
+      - name: Shellcheck install.sh
+        run: shellcheck install.sh
+
+      - name: Shellcheck rendered guest wrapper
+        run: python3 -c "from wayport.ssh import render_guest_wayport_wrapper; print(render_guest_wayport_wrapper())" | shellcheck -s sh -

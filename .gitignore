@@ -236,4 +236,7 @@ __marimo__/
 temp_workdir/
 *.key
 *.pem
+*.build/
+*.dist/
+*.onefile-build/
 
